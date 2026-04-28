@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+from dotenv import dotenv_values
+
+from database.pg_connect import PGConnect
+from database.pg_create_tables import create_reporting_tables
+from database.pg_results import (
+    complete_run,
+    fail_run,
+    insert_batch_metadata,
+    insert_daily_traffic_summary,
+    insert_hourly_error_analysis,
+    insert_run_start,
+    insert_top_requested_resources,
+)
+from pipelines.Pipeline import Pipeline
+
+try:
+    from uuid import uuid7 as builtin_uuid7
+except ImportError:  # Python < 3.14
+    builtin_uuid7 = None
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_FILE = PROJECT_ROOT / ".config"
+DEFAULT_BATCH_SIZE = 10_000
+PIPELINE_NAME = "pig"
+PIG_SCRIPT = PROJECT_ROOT / "pipelines" / "pig" / "scripts" / "logetl.pig"
+PIG_RUN_ROOT = Path("/tmp/logetl/pig_runs")
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PigPipelineConfig:
+    batch_size: int
+    input_paths: tuple[Path, ...]
+    pig_bin: str = "pig"
+
+
+@dataclass(frozen=True)
+class PigPipelineResult:
+    run_id: UUID
+    batch_size: int
+    non_empty_batches: int
+    total_records_processed: int
+    malformed_record_count: int
+    runtime_seconds: float
+
+
+def new_uuid7() -> UUID:
+    if builtin_uuid7 is not None:
+        return builtin_uuid7()
+
+    import secrets
+
+    timestamp_ms = time.time_ns() // 1_000_000
+    random_a = secrets.randbits(12)
+    random_b = secrets.randbits(62)
+    value = (timestamp_ms & ((1 << 48) - 1)) << 80
+    value |= 0x7 << 76
+    value |= random_a << 64
+    value |= 0b10 << 62
+    value |= random_b
+    return UUID(int=value)
+
+
+def load_pig_config(
+    config_file: Path = DEFAULT_CONFIG_FILE,
+    *,
+    batch_size: int | None = None,
+) -> PigPipelineConfig:
+    settings = dotenv_values(config_file) if config_file.exists() else {}
+    resolved_batch_size = batch_size or int(
+        settings.get("BATCH_SIZE") or DEFAULT_BATCH_SIZE
+    )
+    if resolved_batch_size <= 0:
+        raise ValueError("Batch size must be greater than 0.")
+
+    paths = tuple(
+        (PROJECT_ROOT / path).resolve()
+        for path in (
+            settings.get("JULY_LOG", "data/raw/access_log_Jul95.txt"),
+            settings.get("AUG_LOG", "data/raw/access_log_Aug95.txt"),
+        )
+        if path
+    )
+    if len(paths) != 2:
+        raise ValueError("Pig pipeline requires both JULY_LOG and AUG_LOG in .config.")
+    missing_paths = [str(path) for path in paths if not path.exists()]
+    if missing_paths:
+        raise FileNotFoundError(f"Input log file(s) not found: {', '.join(missing_paths)}")
+
+    return PigPipelineConfig(
+        batch_size=resolved_batch_size,
+        input_paths=paths,
+        pig_bin=os.getenv("PIG_BIN") or settings.get("PIG_BIN") or "pig",
+    )
+
+
+class PigPipeline(Pipeline):
+    def __init__(
+        self,
+        config: PigPipelineConfig | None = None,
+        *,
+        pg_connector: PGConnect | None = None,
+    ) -> None:
+        self.config = config or load_pig_config()
+        self.pg_connector = pg_connector or PGConnect()
+
+    def execute(self) -> PigPipelineResult:
+        pg_conn = self.pg_connector.get_connection()
+        create_reporting_tables(pg_conn)
+
+        run_id = new_uuid7()
+        run_dir = PIG_RUN_ROOT / str(run_id)
+        output_dir = run_dir / "outputs"
+
+        started_at = datetime.now(UTC)
+        insert_run_start(
+            pg_conn,
+            run_id=run_id,
+            pipeline_name=PIPELINE_NAME,
+            started_at=started_at,
+            batch_size=self.config.batch_size,
+        )
+
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+            self._run_pig(output_dir)
+
+            completed_at = datetime.now(UTC)
+            batch_rows = self._load_batches(output_dir, run_id, started_at, completed_at)
+            non_empty_batches = len(batch_rows)
+            total_records_processed = sum(row[4] for row in batch_rows)
+            malformed_record_count = sum(row[5] for row in batch_rows)
+            last_batch_id = max((row[1] for row in batch_rows), default=0)
+
+            for row in batch_rows:
+                insert_batch_metadata(
+                    pg_conn,
+                    run_id=row[0],
+                    batch_id=row[1],
+                    started_at=row[2],
+                    completed_at=row[3],
+                    record_count=row[4],
+                    malformed_record_count=row[5],
+                )
+
+            executed_at = completed_at
+            insert_daily_traffic_summary(
+                pg_conn,
+                self._load_daily(output_dir, run_id, "batch", executed_at),
+            )
+            insert_daily_traffic_summary(
+                pg_conn,
+                self._load_daily(
+                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                ),
+            )
+            insert_top_requested_resources(
+                pg_conn,
+                self._load_resources(output_dir, run_id, "batch", executed_at),
+            )
+            insert_top_requested_resources(
+                pg_conn,
+                self._load_resources(
+                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                ),
+            )
+            insert_hourly_error_analysis(
+                pg_conn,
+                self._load_hourly(output_dir, run_id, "batch", executed_at),
+            )
+            insert_hourly_error_analysis(
+                pg_conn,
+                self._load_hourly(
+                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                ),
+            )
+
+            completed_after_load = datetime.now(UTC)
+            runtime_seconds = (completed_after_load - started_at).total_seconds()
+            complete_run(
+                pg_conn,
+                run_id=run_id,
+                completed_at=completed_after_load,
+                runtime_seconds=runtime_seconds,
+                batch_size=self.config.batch_size,
+                non_empty_batches=non_empty_batches,
+                total_records_processed=total_records_processed,
+                malformed_record_count=malformed_record_count,
+            )
+
+            return PigPipelineResult(
+                run_id=run_id,
+                batch_size=self.config.batch_size,
+                non_empty_batches=non_empty_batches,
+                total_records_processed=total_records_processed,
+                malformed_record_count=malformed_record_count,
+                runtime_seconds=runtime_seconds,
+            )
+        except Exception:
+            failed_at = datetime.now(UTC)
+            fail_run(
+                pg_conn,
+                run_id=run_id,
+                completed_at=failed_at,
+                runtime_seconds=(failed_at - started_at).total_seconds(),
+            )
+            raise
+
+    def close(self) -> None:
+        self.pg_connector.close()
+
+    def _run_pig(self, output_dir: Path) -> None:
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+
+        command = [
+            self.config.pig_bin,
+            "-x",
+            "local",
+            "-f",
+            str(PIG_SCRIPT),
+            "-p",
+            f"july_log={self.config.input_paths[0]}",
+            "-p",
+            f"aug_log={self.config.input_paths[1]}",
+            "-p",
+            f"batch_size={self.config.batch_size}",
+            "-p",
+            f"output_dir={output_dir}",
+        ]
+        log_path = output_dir.parent / "pig.log"
+        logger.info("Running Pig local pipeline; Pig log: %s", log_path)
+        with log_path.open("w", encoding="utf-8") as log_file:
+            subprocess.run(
+                command,
+                check=True,
+                env=self._pig_env(),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+
+    def _pig_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        pig_path = shutil.which(self.config.pig_bin)
+        if pig_path:
+            pig_home = Path(pig_path).resolve().parents[1]
+            collections_jar = (
+                pig_home / "lib" / "hadoop3-runtime" / "commons-collections-3.2.2.jar"
+            )
+            if collections_jar.exists():
+                current = env.get("PIG_CLASSPATH", "")
+                env["PIG_CLASSPATH"] = (
+                    f"{collections_jar}:{current}" if current else str(collections_jar)
+                )
+        return env
+
+    def _load_batches(
+        self,
+        output_dir: Path,
+        run_id: UUID,
+        started_at: datetime,
+        completed_at: datetime,
+    ) -> list[tuple]:
+        rows = []
+        for fields in _read_tsv_output(output_dir / "batches"):
+            rows.append(
+                (
+                    run_id,
+                    int(fields[0]),
+                    started_at,
+                    completed_at,
+                    int(fields[1]),
+                    int(fields[2]),
+                )
+            )
+        return rows
+
+    def _load_daily(
+        self,
+        output_dir: Path,
+        run_id: UUID,
+        scope: str,
+        executed_at: datetime,
+        *,
+        final_batch_id: int | None = None,
+    ) -> list[tuple]:
+        rows = []
+        path = output_dir / ("daily_batch" if scope == "batch" else "daily_final")
+        for fields in _read_tsv_output(path):
+            if scope == "batch":
+                batch_id, log_date, status_code, request_count, total_bytes = fields
+            else:
+                log_date, status_code, request_count, total_bytes = fields
+                batch_id = final_batch_id
+            rows.append(
+                (
+                    run_id,
+                    PIPELINE_NAME,
+                    scope,
+                    int(batch_id),
+                    executed_at,
+                    _parse_log_date(log_date),
+                    int(status_code),
+                    int(request_count),
+                    int(total_bytes),
+                )
+            )
+        return rows
+
+    def _load_resources(
+        self,
+        output_dir: Path,
+        run_id: UUID,
+        scope: str,
+        executed_at: datetime,
+        *,
+        final_batch_id: int | None = None,
+    ) -> list[tuple]:
+        rows = []
+        ranks_by_batch: dict[int, int] = {}
+        path = output_dir / ("resources_batch" if scope == "batch" else "resources_final")
+
+        for fields in _read_tsv_output(path):
+            if scope == "batch":
+                batch_id, resource_path, request_count, total_bytes, host_count = fields
+                batch_id = int(batch_id)
+            else:
+                resource_path, request_count, total_bytes, host_count = fields
+                batch_id = int(final_batch_id)
+
+            ranks_by_batch[batch_id] = ranks_by_batch.get(batch_id, 0) + 1
+            rows.append(
+                (
+                    run_id,
+                    PIPELINE_NAME,
+                    scope,
+                    batch_id,
+                    executed_at,
+                    resource_path,
+                    ranks_by_batch[batch_id],
+                    int(request_count),
+                    int(total_bytes),
+                    int(host_count),
+                )
+            )
+        return rows
+
+    def _load_hourly(
+        self,
+        output_dir: Path,
+        run_id: UUID,
+        scope: str,
+        executed_at: datetime,
+        *,
+        final_batch_id: int | None = None,
+    ) -> list[tuple]:
+        rows = []
+        path = output_dir / ("hourly_batch" if scope == "batch" else "hourly_final")
+        for fields in _read_tsv_output(path):
+            if scope == "batch":
+                (
+                    batch_id,
+                    log_date,
+                    log_hour,
+                    error_count,
+                    total_count,
+                    error_rate,
+                    host_count,
+                ) = fields
+            else:
+                log_date, log_hour, error_count, total_count, error_rate, host_count = fields
+                batch_id = final_batch_id
+            rows.append(
+                (
+                    run_id,
+                    PIPELINE_NAME,
+                    scope,
+                    int(batch_id),
+                    executed_at,
+                    _parse_log_date(log_date),
+                    int(log_hour),
+                    int(error_count),
+                    int(total_count),
+                    float(error_rate),
+                    int(host_count),
+                )
+            )
+        return rows
+
+
+def _read_tsv_output(path: Path) -> list[list[str]]:
+    rows = []
+    for part_file in sorted(path.glob("part-*")):
+        with part_file.open("r", encoding="utf-8") as file:
+            for line in file:
+                rows.append(line.rstrip("\n").split("\t"))
+    return rows
+
+
+def _parse_log_date(value: str):
+    return datetime.strptime(value, "%d/%b/%Y").date()
