@@ -3,11 +3,18 @@ from __future__ import annotations
 from decimal import Decimal
 from uuid import UUID
 
-REPORT_TOP_N = 5
+REPORT_TOP_N = 20
 TABLE_WIDTH = 88
 
 
-def print_run_report(conn, run_id: UUID, *, top_n: int = REPORT_TOP_N) -> None:
+def print_run_report(
+    conn,
+    run_id: UUID,
+    *,
+    top_n: int = REPORT_TOP_N,
+    queries: frozenset[str] | None = None,
+) -> None:
+    queries = queries or frozenset(("daily", "resources", "hourly"))
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -32,8 +39,13 @@ def print_run_report(conn, run_id: UUID, *, top_n: int = REPORT_TOP_N) -> None:
             print(f"No run found for run_id={run_id}")
             return
 
-        batch_row_counts = _get_batch_result_row_counts(cur, run_id)
+        batch_row_counts = _get_batch_result_row_counts(cur, run_id, queries)
 
+        batch_result_summary = ", ".join(
+            f"{key}={batch_row_counts[key]}"
+            for key in ("daily", "resources", "hourly")
+            if key in queries
+        )
         _print_kv_section(
             "Run Summary",
             [
@@ -48,28 +60,28 @@ def print_run_report(conn, run_id: UUID, *, top_n: int = REPORT_TOP_N) -> None:
                 ("total_records", _format_int(run[6])),
                 ("average_batch_size", _format_decimal(run[7], 3)),
                 ("malformed_records", _format_int(run[8])),
-                (
-                    "batch_result_rows",
-                    "daily={daily}, resources={resources}, hourly={hourly}".format(
-                        **batch_row_counts
-                    ),
-                ),
+                ("batch_result_rows", batch_result_summary),
             ],
         )
 
         _print_batch_results(cur, run_id)
-        _print_daily_traffic_summary(cur, run_id, top_n)
-        _print_top_requested_resources(cur, run_id, top_n)
-        _print_hourly_error_analysis(cur, run_id, top_n)
+        if "daily" in queries:
+            _print_daily_traffic_summary(cur, run_id, top_n)
+        if "resources" in queries:
+            _print_top_requested_resources(cur, run_id, top_n)
+        if "hourly" in queries:
+            _print_hourly_error_analysis(cur, run_id, top_n)
 
 
-def _get_batch_result_row_counts(cur, run_id: UUID) -> dict[str, int]:
+def _get_batch_result_row_counts(cur, run_id: UUID, queries: frozenset[str]) -> dict[str, int]:
     counts = {}
     for key, table in (
         ("daily", "daily_traffic_summary"),
         ("resources", "top_requested_resources"),
         ("hourly", "hourly_error_analysis"),
     ):
+        if key not in queries:
+            continue
         cur.execute(
             f"""
             SELECT COUNT(*)
@@ -88,7 +100,6 @@ def _print_batch_results(cur, run_id: UUID) -> None:
         SELECT
             batch_id,
             record_count,
-            malformed_record_count,
             ROUND(EXTRACT(EPOCH FROM completed_at - started_at)::numeric, 3)
         FROM etl_batches
         WHERE run_id = %s
@@ -100,16 +111,15 @@ def _print_batch_results(cur, run_id: UUID) -> None:
         (
             _format_int(row[0]),
             _format_int(row[1]),
-            _format_int(row[2]),
-            _format_decimal(row[3], 3),
+            _format_decimal(row[2], 3),
         )
         for row in cur.fetchall()
     ]
     _print_table(
         "Full Batch Results",
-        ("batch", "records", "malformed", "duration_s"),
+        ("batch", "records", "duration_s"),
         rows,
-        right_align={0, 1, 2, 3},
+        right_align={0, 1, 2},
     )
 
 

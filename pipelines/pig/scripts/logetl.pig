@@ -1,27 +1,18 @@
 july_raw = LOAD '$july_log' USING TextLoader() AS (raw_line:chararray);
 aug_raw = LOAD '$aug_log' USING TextLoader() AS (raw_line:chararray);
 
-july_ranked = RANK july_raw;
-july_numbered = FOREACH july_ranked GENERATE
-    rank_july_raw AS line_no:long,
+july_numbered = FOREACH july_raw GENERATE
+    1 AS batch_id:int,
     raw_line AS raw_line:chararray;
 
-july_count_grouped = GROUP july_raw ALL;
-july_count = FOREACH july_count_grouped GENERATE COUNT(july_raw) AS row_count:long;
-
-aug_ranked = RANK aug_raw;
-aug_numbered_base = FOREACH aug_ranked GENERATE
-    rank_aug_raw AS aug_line_no:long,
+aug_numbered = FOREACH aug_raw GENERATE
+    2 AS batch_id:int,
     raw_line AS raw_line:chararray;
-aug_with_offset = CROSS aug_numbered_base, july_count;
-aug_numbered = FOREACH aug_with_offset GENERATE
-    aug_numbered_base::aug_line_no + july_count::row_count AS line_no:long,
-    aug_numbered_base::raw_line AS raw_line:chararray;
 
 raw = UNION july_numbered, aug_numbered;
 
 parsed = FOREACH raw GENERATE
-    (int)FLOOR((double)(line_no - 1L) / (double)$batch_size) + 1 AS batch_id:int,
+    batch_id,
     REGEX_EXTRACT(raw_line, '^(\\S+) \\S+ \\S+ \\[([^\\]]+)\\] "([^"]*)" (\\d{3})(?: (\\S+))?$', 1) AS host:chararray,
     REGEX_EXTRACT(raw_line, '^(\\S+) \\S+ \\S+ \\[([^\\]]+)\\] "([^"]*)" (\\d{3})(?: (\\S+))?$', 2) AS timestamp_raw:chararray,
     REGEX_EXTRACT(raw_line, '^(\\S+) \\S+ \\S+ \\[([^\\]]+)\\] "([^"]*)" (\\d{3})(?: (\\S+))?$', 3) AS request:chararray,
@@ -61,14 +52,12 @@ structured = FOREACH parsed GENERATE
 
 valid_logs = FILTER structured BY valid == 1;
 
-batches_grouped = GROUP structured BY batch_id;
-batches = FOREACH batches_grouped {
-    malformed = FILTER structured BY valid == 0;
-    GENERATE
-        group AS batch_id:int,
-        COUNT(structured) AS record_count:long,
-        COUNT(malformed) AS malformed_record_count:long;
-};
+batch_fields = FOREACH structured GENERATE batch_id, (valid == 0 ? 1L : 0L) AS is_malformed:long;
+batches_grouped = GROUP batch_fields BY batch_id;
+batches = FOREACH batches_grouped GENERATE
+    group AS batch_id:int,
+    COUNT(batch_fields) AS record_count:long,
+    SUM(batch_fields.is_malformed) AS malformed_record_count:long;
 STORE batches INTO '$output_dir/batches' USING PigStorage('\t');
 
 daily_batch_grouped = GROUP valid_logs BY (batch_id, log_date, status_code);

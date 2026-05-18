@@ -33,7 +33,6 @@ except ImportError:  # Python < 3.14
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_FILE = PROJECT_ROOT / ".config"
-DEFAULT_BATCH_SIZE = 10_000
 PIPELINE_NAME = "pig"
 PIG_SCRIPT = PROJECT_ROOT / "pipelines" / "pig" / "scripts" / "logetl.pig"
 PIG_RUN_ROOT = Path("/tmp/logetl/pig_runs")
@@ -43,7 +42,6 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PigPipelineConfig:
-    batch_size: int
     input_paths: tuple[Path, ...]
     pig_bin: str = "pig"
 
@@ -81,10 +79,7 @@ def load_pig_config(
     batch_size: int | None = None,
 ) -> PigPipelineConfig:
     settings = dotenv_values(config_file) if config_file.exists() else {}
-    resolved_batch_size = batch_size or int(
-        settings.get("BATCH_SIZE") or DEFAULT_BATCH_SIZE
-    )
-    if resolved_batch_size <= 0:
+    if batch_size is not None and batch_size <= 0:
         raise ValueError("Batch size must be greater than 0.")
 
     paths = tuple(
@@ -102,7 +97,6 @@ def load_pig_config(
         raise FileNotFoundError(f"Input log file(s) not found: {', '.join(missing_paths)}")
 
     return PigPipelineConfig(
-        batch_size=resolved_batch_size,
         input_paths=paths,
         pig_bin=os.getenv("PIG_BIN") or settings.get("PIG_BIN") or "pig",
     )
@@ -118,7 +112,8 @@ class PigPipeline(Pipeline):
         self.config = config or load_pig_config()
         self.pg_connector = pg_connector or PGConnect()
 
-    def execute(self) -> PigPipelineResult:
+    def execute(self, *, queries: frozenset[str] | None = None) -> PigPipelineResult:
+        queries = queries or frozenset(("daily", "resources", "hourly"))
         pg_conn = self.pg_connector.get_connection()
         create_reporting_tables(pg_conn)
 
@@ -132,7 +127,7 @@ class PigPipeline(Pipeline):
             run_id=run_id,
             pipeline_name=PIPELINE_NAME,
             started_at=started_at,
-            batch_size=self.config.batch_size,
+            batch_size=batch_size_from_totals(0, 0),
         )
 
         try:
@@ -158,36 +153,39 @@ class PigPipeline(Pipeline):
                 )
 
             executed_at = completed_at
-            insert_daily_traffic_summary(
-                pg_conn,
-                self._load_daily(output_dir, run_id, "batch", executed_at),
-            )
-            insert_daily_traffic_summary(
-                pg_conn,
-                self._load_daily(
-                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
-                ),
-            )
-            insert_top_requested_resources(
-                pg_conn,
-                self._load_resources(output_dir, run_id, "batch", executed_at),
-            )
-            insert_top_requested_resources(
-                pg_conn,
-                self._load_resources(
-                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
-                ),
-            )
-            insert_hourly_error_analysis(
-                pg_conn,
-                self._load_hourly(output_dir, run_id, "batch", executed_at),
-            )
-            insert_hourly_error_analysis(
-                pg_conn,
-                self._load_hourly(
-                    output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
-                ),
-            )
+            if "daily" in queries:
+                insert_daily_traffic_summary(
+                    pg_conn,
+                    self._load_daily(output_dir, run_id, "batch", executed_at),
+                )
+                insert_daily_traffic_summary(
+                    pg_conn,
+                    self._load_daily(
+                        output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                    ),
+                )
+            if "resources" in queries:
+                insert_top_requested_resources(
+                    pg_conn,
+                    self._load_resources(output_dir, run_id, "batch", executed_at),
+                )
+                insert_top_requested_resources(
+                    pg_conn,
+                    self._load_resources(
+                        output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                    ),
+                )
+            if "hourly" in queries:
+                insert_hourly_error_analysis(
+                    pg_conn,
+                    self._load_hourly(output_dir, run_id, "batch", executed_at),
+                )
+                insert_hourly_error_analysis(
+                    pg_conn,
+                    self._load_hourly(
+                        output_dir, run_id, "final", executed_at, final_batch_id=last_batch_id
+                    ),
+                )
 
             completed_after_load = datetime.now(UTC)
             runtime_seconds = (completed_after_load - started_at).total_seconds()
@@ -196,7 +194,10 @@ class PigPipeline(Pipeline):
                 run_id=run_id,
                 completed_at=completed_after_load,
                 runtime_seconds=runtime_seconds,
-                batch_size=self.config.batch_size,
+                batch_size=batch_size_from_totals(
+                    total_records_processed,
+                    non_empty_batches,
+                ),
                 non_empty_batches=non_empty_batches,
                 total_records_processed=total_records_processed,
                 malformed_record_count=malformed_record_count,
@@ -204,7 +205,10 @@ class PigPipeline(Pipeline):
 
             return PigPipelineResult(
                 run_id=run_id,
-                batch_size=self.config.batch_size,
+                batch_size=batch_size_from_totals(
+                    total_records_processed,
+                    non_empty_batches,
+                ),
                 non_empty_batches=non_empty_batches,
                 total_records_processed=total_records_processed,
                 malformed_record_count=malformed_record_count,
@@ -238,8 +242,6 @@ class PigPipeline(Pipeline):
             "-p",
             f"aug_log={self.config.input_paths[1]}",
             "-p",
-            f"batch_size={self.config.batch_size}",
-            "-p",
             f"output_dir={output_dir}",
         ]
         log_path = output_dir.parent / "pig.log"
@@ -255,6 +257,7 @@ class PigPipeline(Pipeline):
 
     def _pig_env(self) -> dict[str, str]:
         env = os.environ.copy()
+        env["PIG_HEAPSIZE"] = "6144"
         pig_path = shutil.which(self.config.pig_bin)
         if pig_path:
             pig_home = Path(pig_path).resolve().parents[1]
@@ -413,3 +416,9 @@ def _read_tsv_output(path: Path) -> list[list[str]]:
 
 def _parse_log_date(value: str):
     return datetime.strptime(value, "%d/%b/%Y").date()
+
+
+def batch_size_from_totals(total_records: int, batch_count: int) -> int:
+    if batch_count == 0:
+        return 1
+    return max(1, round(total_records / batch_count))

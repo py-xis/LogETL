@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 
 LOG_PATTERN = re.compile(
     r'^(?P<host>\S+) \S+ \S+ \[(?P<timestamp>[^\]]+)\] '
-    r'"(?P<request>[^"]*)" (?P<status_code>\d{3}) (?P<bytes>\S+)$'
+    r'"(?P<request>[^"]*)" (?P<status_code>\d{3})(?: (?P<bytes>\S+))?$'
 )
+
 TIMESTAMP_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
 
 
@@ -30,15 +31,19 @@ def parse_log_line(raw_line: str) -> ParsedLogRecord:
         )
 
     parts = match.groupdict()
+    timestamp_raw = parts["timestamp"]
 
     try:
-        local_timestamp = datetime.strptime(parts["timestamp"], TIMESTAMP_FORMAT)
-    except ValueError as exc:
+        timestamp = datetime.strptime(timestamp_raw, TIMESTAMP_FORMAT).astimezone(timezone.utc)
+    except ValueError:
         return ParsedLogRecord(
             valid=False,
             data={"raw_line": line},
-            parse_error=f"invalid timestamp: {exc}",
+            parse_error="timestamp did not match expected format",
         )
+
+    log_date = timestamp.date().isoformat()
+    log_hour = timestamp.hour
 
     try:
         status_code = int(parts["status_code"])
@@ -49,9 +54,9 @@ def parse_log_line(raw_line: str) -> ParsedLogRecord:
             parse_error=f"invalid status code: {exc}",
         )
 
-    raw_bytes = parts["bytes"]
+    raw_bytes = parts.get("bytes")
     try:
-        bytes_transferred = 0 if raw_bytes == "-" else int(raw_bytes)
+        bytes_transferred = 0 if raw_bytes in (None, "-") else int(raw_bytes)
     except ValueError as exc:
         return ParsedLogRecord(
             valid=False,
@@ -60,25 +65,25 @@ def parse_log_line(raw_line: str) -> ParsedLogRecord:
         )
 
     request_parts = parts["request"].split()
-    if len(request_parts) < 2:
+    if len(request_parts) < 2 or len(request_parts) > 3:
         return ParsedLogRecord(
             valid=False,
             data={"raw_line": line},
-            parse_error="request field did not include method and resource path",
+            parse_error="request field did not include method, resource path, and optional protocol",
         )
 
     method = request_parts[0]
-    protocol_version = request_parts[-1] if len(request_parts) >= 3 else None
-    resource_path = " ".join(request_parts[1:-1]) if protocol_version else request_parts[1]
+    protocol_version = request_parts[2] if len(request_parts) == 3 else None
+    resource_path = request_parts[1]
 
     return ParsedLogRecord(
         valid=True,
         data={
             "host": parts["host"],
-            "timestamp": local_timestamp.astimezone(timezone.utc),
-            "timestamp_raw": parts["timestamp"],
-            "log_date": local_timestamp.date().isoformat(),
-            "log_hour": local_timestamp.hour,
+            "timestamp": timestamp,
+            "timestamp_raw": timestamp_raw,
+            "log_date": log_date,
+            "log_hour": log_hour,
             "http_method": method,
             "resource_path": resource_path,
             "protocol_version": protocol_version,

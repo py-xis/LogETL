@@ -35,7 +35,8 @@ except ImportError:  # Python 3.13 does not have uuid7 yet.
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_FILE = PROJECT_ROOT / ".config"
-DEFAULT_BATCH_SIZE = 10_000
+DEFAULT_CHUNK_SIZE = 10_000
+DEFAULT_BATCH_SIZE = DEFAULT_CHUNK_SIZE
 PIPELINE_NAME = "mongodb"
 
 DEFAULT_MONGO_DATABASE = "logetl"
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class MongoPipelineConfig:
-    batch_size: int
+    chunk_size: int
     input_paths: tuple[Path, ...]
     mongo_database: str = DEFAULT_MONGO_DATABASE
     mongo_collection: str = DEFAULT_MONGO_COLLECTION
@@ -73,9 +74,9 @@ def load_pipeline_config(
     settings = dotenv_values(config_file) if config_file.exists() else {}
     env_settings = dotenv_values(PROJECT_ROOT / ".env")
 
-    resolved_batch_size = batch_size or int(settings.get("BATCH_SIZE") or DEFAULT_BATCH_SIZE)
-    if resolved_batch_size <= 0:
-        raise ValueError("Batch size must be greater than 0.")
+    resolved_chunk_size = batch_size or int(settings.get("BATCH_SIZE") or DEFAULT_CHUNK_SIZE)
+    if resolved_chunk_size <= 0:
+        raise ValueError("Chunk size must be greater than 0.")
 
     if input_paths is None:
         input_paths = (
@@ -89,7 +90,7 @@ def load_pipeline_config(
         raise FileNotFoundError(f"Input log file(s) not found: {', '.join(missing_paths)}")
 
     return MongoPipelineConfig(
-        batch_size=resolved_batch_size,
+        chunk_size=resolved_chunk_size,
         input_paths=paths,
         mongo_database=_config_value(settings, env_settings, "MONGO_DATABASE", DEFAULT_MONGO_DATABASE),
         mongo_collection=_config_value(settings, env_settings, "MONGO_COLLECTION", DEFAULT_MONGO_COLLECTION),
@@ -106,28 +107,17 @@ def _config_value(settings: dict, env_settings: dict, key: str, default: str) ->
     return os.getenv(key) or settings.get(key) or env_settings.get(key) or default
 
 
-def iter_log_batches(input_paths: tuple[Path, ...], batch_size: int):
-    batch = []
-    global_line_number = 0
-
-    for input_path in input_paths:
-        with input_path.open("r", encoding="latin-1", errors="replace") as log_file:
-            for source_line_number, line in enumerate(log_file, start=1):
-                global_line_number += 1
-                batch.append(
-                    {
-                        "source_file": str(input_path),
-                        "source_line_number": source_line_number,
-                        "global_line_number": global_line_number,
-                        "text": line,
-                    }
-                )
-                if len(batch) == batch_size:
-                    yield batch
-                    batch = []
-
-    if batch:
-        yield batch
+def iter_log_records(input_path: Path, global_line_start: int = 0):
+    global_line_number = global_line_start
+    with input_path.open("r", encoding="latin-1", errors="replace") as log_file:
+        for source_line_number, line in enumerate(log_file, start=1):
+            global_line_number += 1
+            yield {
+                "source_file": str(input_path),
+                "source_line_number": source_line_number,
+                "global_line_number": global_line_number,
+                "text": line,
+            }
 
 
 class MongoDBPipeline:
@@ -136,7 +126,8 @@ class MongoDBPipeline:
         self.mongo_connector = MongoConnect()
         self.pg_connector = PGConnect()
 
-    def execute(self) -> MongoPipelineResult:
+    def execute(self, *, queries: frozenset[str] | None = None) -> MongoPipelineResult:
+        queries = queries or frozenset(("daily", "resources", "hourly"))
         mongo_client = self.mongo_connector.get_connection()
         pg_conn = self.pg_connector.get_connection()
         create_reporting_tables(pg_conn)
@@ -155,7 +146,7 @@ class MongoDBPipeline:
             run_id=run_id,
             pipeline_name=PIPELINE_NAME,
             started_at=started_at,
-            batch_size=self.config.batch_size,
+            batch_size=self.config.chunk_size,
         )
 
         total_records = 0
@@ -163,19 +154,29 @@ class MongoDBPipeline:
         batch_count = 0
 
         try:
-            for batch_id, batch in enumerate(
-                iter_log_batches(self.config.input_paths, self.config.batch_size),
-                start=1,
-            ):
+            for batch_id, input_path in enumerate(self.config.input_paths, start=1):
                 batch_started_at = datetime.now(UTC)
                 batch_uuid = str(make_uuid())
-                docs, malformed_count = build_batch_documents(
-                    batch,
-                    run_id_text=run_id_text,
-                    batch_id=batch_id,
-                    batch_uuid=batch_uuid,
-                    ingested_at=batch_started_at,
-                )
+                docs = []
+                record_count = 0
+                malformed_count = 0
+
+                for raw_record in iter_log_records(input_path, total_records):
+                    doc = build_log_document(
+                        raw_record,
+                        run_id_text=run_id_text,
+                        batch_id=batch_id,
+                        batch_uuid=batch_uuid,
+                        ingested_at=batch_started_at,
+                    )
+                    record_count += 1
+                    if not doc["valid"]:
+                        malformed_count += 1
+                    docs.append(doc)
+
+                    if len(docs) == self.config.chunk_size:
+                        logs.insert_many(docs, ordered=False)
+                        docs = []
 
                 if docs:
                     logs.insert_many(docs, ordered=False)
@@ -187,11 +188,11 @@ class MongoDBPipeline:
                     batch_id=batch_id,
                     started_at=batch_started_at,
                     completed_at=batch_completed_at,
-                    record_count=len(batch),
+                    record_count=record_count,
                     malformed_record_count=malformed_count,
                 )
 
-                batch_results = run_batch_queries(logs, run_id_text, batch_id)
+                batch_results = run_batch_queries(logs, run_id_text, batch_id, queries)
                 save_query_results(
                     results,
                     pg_conn,
@@ -200,21 +201,17 @@ class MongoDBPipeline:
                     result_scope="batch",
                     batch_id=batch_id,
                     query_results=batch_results,
+                    queries=queries,
                 )
 
                 batch_count += 1
-                total_records += len(batch)
+                total_records += record_count
                 total_malformed += malformed_count
 
-                logger.info(
-                    "Finished MongoDB batch %s: %s records, %s malformed",
-                    batch_id,
-                    len(batch),
-                    malformed_count,
-                )
+                logger.info("Finished MongoDB batch %s: %s records", batch_id, record_count)
 
             if batch_count:
-                final_results = run_final_queries(results, run_id_text)
+                final_results = run_final_queries(logs, run_id_text, queries)
                 save_query_results(
                     results,
                     pg_conn,
@@ -223,6 +220,7 @@ class MongoDBPipeline:
                     result_scope="final",
                     batch_id=batch_count,
                     query_results=final_results,
+                    queries=queries,
                 )
 
             completed_at = datetime.now(UTC)
@@ -232,7 +230,7 @@ class MongoDBPipeline:
                 run_id=run_id,
                 completed_at=completed_at,
                 runtime_seconds=runtime_seconds,
-                batch_size=self.config.batch_size,
+                batch_size=run_batch_size(total_records, batch_count),
                 non_empty_batches=batch_count,
                 total_records_processed=total_records,
                 malformed_record_count=total_malformed,
@@ -240,7 +238,7 @@ class MongoDBPipeline:
 
             return MongoPipelineResult(
                 run_id=run_id,
-                batch_size=self.config.batch_size,
+                batch_size=run_batch_size(total_records, batch_count),
                 non_empty_batches=batch_count,
                 total_records_processed=total_records,
                 malformed_record_count=total_malformed,
@@ -261,112 +259,73 @@ class MongoDBPipeline:
         self.pg_connector.close()
 
 
-def build_batch_documents(
-    batch: list[dict],
+def build_log_document(
+    raw_record: dict,
     *,
     run_id_text: str,
     batch_id: int,
     batch_uuid: str,
     ingested_at: datetime,
-) -> tuple[list[dict], int]:
-    docs = []
-    malformed_count = 0
-
-    for raw_record in batch:
-        parsed = parse_log_line(raw_record["text"])
-        doc = {
-            "run_id": run_id_text,
-            "batch_id": batch_id,
-            "batch_uuid": batch_uuid,
-            "source_file": raw_record["source_file"],
-            "source_line_number": raw_record["source_line_number"],
-            "global_line_number": raw_record["global_line_number"],
-            "ingested_at": ingested_at,
-            "valid": parsed.valid,
-            **parsed.data,
-        }
-        if not parsed.valid:
-            malformed_count += 1
-            doc["parse_error"] = parsed.parse_error
-        docs.append(doc)
-
-    return docs, malformed_count
+) -> dict:
+    parsed = parse_log_line(raw_record["text"])
+    doc = {
+        "run_id": run_id_text,
+        "batch_id": batch_id,
+        "batch_uuid": batch_uuid,
+        "source_file": raw_record["source_file"],
+        "source_line_number": raw_record["source_line_number"],
+        "global_line_number": raw_record["global_line_number"],
+        "ingested_at": ingested_at,
+        "valid": parsed.valid,
+        **parsed.data,
+    }
+    if not parsed.valid:
+        doc["parse_error"] = parsed.parse_error
+    return doc
 
 
-def run_batch_queries(logs, run_id_text: str, batch_id: int) -> dict[str, list[dict]]:
+def run_batch_queries(
+    logs, run_id_text: str, batch_id: int, queries: frozenset[str]
+) -> dict[str, list[dict]]:
     match_filter = {"run_id": run_id_text, "valid": True, "batch_id": batch_id}
-    return {
-        "daily": list(
-            logs.aggregate(
-                daily_traffic_summary.build_pipeline(match_filter),
-                allowDiskUse=True,
-            )
-        ),
-        "resources": list(
-            logs.aggregate(
-                top_requested_resources.build_pipeline(
-                    match_filter,
-                    limit=None,
-                    include_distinct_hosts=True,
-                ),
-                allowDiskUse=True,
-            )
-        ),
-        "hourly": list(
-            logs.aggregate(
-                hourly_error_analysis.build_pipeline(
-                    match_filter,
-                    include_error_hosts=True,
-                ),
-                allowDiskUse=True,
-            )
-        ),
-    }
+    result = {}
+    if "daily" in queries:
+        result["daily"] = list(
+            logs.aggregate(daily_traffic_summary.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    if "resources" in queries:
+        result["resources"] = list(
+            logs.aggregate(top_requested_resources.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    if "hourly" in queries:
+        result["hourly"] = list(
+            logs.aggregate(hourly_error_analysis.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    return result
 
 
-def run_final_queries(results, run_id_text: str) -> dict[str, list[dict]]:
-    daily_filter = {
-        "run_id": run_id_text,
-        "query_name": daily_traffic_summary.QUERY_NAME,
-        "result_scope": "batch",
-    }
-    resources_filter = {
-        "run_id": run_id_text,
-        "query_name": top_requested_resources.QUERY_NAME,
-        "result_scope": "batch",
-    }
-    hourly_filter = {
-        "run_id": run_id_text,
-        "query_name": hourly_error_analysis.QUERY_NAME,
-        "result_scope": "batch",
-    }
+def run_final_queries(logs, run_id_text: str, queries: frozenset[str]) -> dict[str, list[dict]]:
+    match_filter = {"run_id": run_id_text, "valid": True}
+    result = {}
+    if "daily" in queries:
+        result["daily"] = list(
+            logs.aggregate(daily_traffic_summary.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    if "resources" in queries:
+        result["resources"] = list(
+            logs.aggregate(top_requested_resources.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    if "hourly" in queries:
+        result["hourly"] = list(
+            logs.aggregate(hourly_error_analysis.build_pipeline(match_filter), allowDiskUse=True)
+        )
+    return result
 
-    return {
-        "daily": list(
-            results.aggregate(
-                daily_traffic_summary.build_final_from_batch_results_pipeline(
-                    daily_filter
-                ),
-                allowDiskUse=True,
-            )
-        ),
-        "resources": list(
-            results.aggregate(
-                top_requested_resources.build_final_from_batch_results_pipeline(
-                    resources_filter
-                ),
-                allowDiskUse=True,
-            )
-        ),
-        "hourly": list(
-            results.aggregate(
-                hourly_error_analysis.build_final_from_batch_results_pipeline(
-                    hourly_filter
-                ),
-                allowDiskUse=True,
-            )
-        ),
-    }
+
+def run_batch_size(total_records: int, batch_count: int) -> int:
+    if batch_count == 0:
+        return 1
+    return max(1, round(total_records / batch_count))
 
 
 def save_query_results(
@@ -378,60 +337,64 @@ def save_query_results(
     result_scope: str,
     batch_id: int,
     query_results: dict[str, list[dict]],
+    queries: frozenset[str],
 ) -> None:
     executed_at = datetime.now(UTC)
 
-    daily_docs = store_result_docs(
-        results, query_results["daily"], daily_traffic_summary.QUERY_NAME,
-        run_id_text, result_scope, batch_id, executed_at
-    )
-    insert_daily_traffic_summary(
-        pg_conn,
-        daily_traffic_summary.to_postgres_rows(
-            daily_docs,
-            run_id=run_id,
-            pipeline_name=PIPELINE_NAME,
-            result_scope=result_scope,
-            batch_id=batch_id,
-            executed_at=executed_at,
-        ),
-    )
+    if "daily" in queries:
+        daily_docs = store_result_docs(
+            results, query_results["daily"], daily_traffic_summary.QUERY_NAME,
+            run_id_text, result_scope, batch_id, executed_at
+        )
+        insert_daily_traffic_summary(
+            pg_conn,
+            daily_traffic_summary.to_postgres_rows(
+                daily_docs,
+                run_id=run_id,
+                pipeline_name=PIPELINE_NAME,
+                result_scope=result_scope,
+                batch_id=batch_id,
+                executed_at=executed_at,
+            ),
+        )
 
-    ranked_resources = [
-        {**doc, "request_rank": rank}
-        for rank, doc in enumerate(query_results["resources"], start=1)
-    ]
-    resource_docs = store_result_docs(
-        results, ranked_resources, top_requested_resources.QUERY_NAME,
-        run_id_text, result_scope, batch_id, executed_at
-    )
-    insert_top_requested_resources(
-        pg_conn,
-        top_requested_resources.to_postgres_rows(
-            resource_docs[:20],
-            run_id=run_id,
-            pipeline_name=PIPELINE_NAME,
-            result_scope=result_scope,
-            batch_id=batch_id,
-            executed_at=executed_at,
-        ),
-    )
+    if "resources" in queries:
+        ranked_resources = [
+            {**doc, "request_rank": rank}
+            for rank, doc in enumerate(query_results["resources"], start=1)
+        ]
+        resource_docs = store_result_docs(
+            results, ranked_resources, top_requested_resources.QUERY_NAME,
+            run_id_text, result_scope, batch_id, executed_at
+        )
+        insert_top_requested_resources(
+            pg_conn,
+            top_requested_resources.to_postgres_rows(
+                resource_docs[:20],
+                run_id=run_id,
+                pipeline_name=PIPELINE_NAME,
+                result_scope=result_scope,
+                batch_id=batch_id,
+                executed_at=executed_at,
+            ),
+        )
 
-    hourly_docs = store_result_docs(
-        results, query_results["hourly"], hourly_error_analysis.QUERY_NAME,
-        run_id_text, result_scope, batch_id, executed_at
-    )
-    insert_hourly_error_analysis(
-        pg_conn,
-        hourly_error_analysis.to_postgres_rows(
-            hourly_docs,
-            run_id=run_id,
-            pipeline_name=PIPELINE_NAME,
-            result_scope=result_scope,
-            batch_id=batch_id,
-            executed_at=executed_at,
-        ),
-    )
+    if "hourly" in queries:
+        hourly_docs = store_result_docs(
+            results, query_results["hourly"], hourly_error_analysis.QUERY_NAME,
+            run_id_text, result_scope, batch_id, executed_at
+        )
+        insert_hourly_error_analysis(
+            pg_conn,
+            hourly_error_analysis.to_postgres_rows(
+                hourly_docs,
+                run_id=run_id,
+                pipeline_name=PIPELINE_NAME,
+                result_scope=result_scope,
+                batch_id=batch_id,
+                executed_at=executed_at,
+            ),
+        )
 
 
 def store_result_docs(

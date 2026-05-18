@@ -1,14 +1,21 @@
-import curses
 import logging
+import os
+import select
 import sys
+import termios
+import tty
 from argparse import ArgumentParser
 from pathlib import Path
 from uuid import UUID
 
 from database.pg_connect import PGConnect
 from database.pg_report import print_run_report
+from pipelines.hive.hive_pipeline import HivePipeline, load_hive_config
+from pipelines.mapreduce.mapreduce_pipeline import (
+    MapReducePipeline,
+    load_mapreduce_config,
+)
 from pipelines.mongodb.mongo_ingest import (
-    DEFAULT_BATCH_SIZE,
     MongoDBPipeline,
     load_pipeline_config,
 )
@@ -23,11 +30,35 @@ PIPELINE_LABELS = {
     "mapreduce": "MapReduce",
     "hive": "Hive",
 }
-IMPLEMENTED_PIPELINES = {"mongodb", "pig"}
+IMPLEMENTED_PIPELINES = {"mongodb", "pig", "mapreduce", "hive"}
+
+QUERIES = ("daily", "resources", "hourly")
+QUERY_LABELS = {
+    "daily": "Daily Traffic Summary",
+    "resources": "Top Requested Resources",
+    "hourly": "Hourly Error Analysis",
+}
+
+
+BANNER = r"""
+ __                            ________  ________  __
+/  |                          /        |/        |/  |
+$$ |        ______    ______  $$$$$$$$/ $$$$$$$$/ $$ |
+$$ |       /      \  /      \ $$ |__       $$ |   $$ |
+$$ |      /$$$$$$  |/$$$$$$  |$$    |      $$ |   $$ |
+$$ |      $$ |  $$ |$$ |  $$ |$$$$$/       $$ |   $$ |
+$$ |_____ $$ \__$$ |$$ \__$$ |$$ |_____    $$ |   $$ |_____
+$$       |$$    $$/ $$    $$ |$$       |   $$ |   $$       |
+$$$$$$$$/  $$$$$$/   $$$$$$$ |$$$$$$$$/    $$/    $$$$$$$$/
+                    /  \__$$ |
+                    $$    $$/
+                     $$$$$$/
+"""
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
+    print(BANNER)
     parser = ArgumentParser(description="Run the LogETL analytics pipeline.")
     parser.add_argument(
         "--pipeline",
@@ -35,9 +66,20 @@ def main():
         help="Execution backend to use. If omitted, an arrow-key selector is shown.",
     )
     parser.add_argument(
+        "--query",
+        choices=QUERIES,
+        action="append",
+        dest="queries",
+        metavar="QUERY",
+        help="Query to run: daily, resources, hourly (repeatable). If omitted, a selector is shown.",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
-        help="Number of raw log records to process per batch.",
+        help=(
+            "Internal streaming chunk size. Logical batches are fixed as "
+            "Batch 1 = July logs and Batch 2 = August logs."
+        ),
     )
     parser.add_argument(
         "--config",
@@ -65,18 +107,31 @@ def main():
             connector.close()
         return
 
-    selected_pipeline = args.pipeline or select_pipeline_interactively()
+    selected_pipeline = args.pipeline or _select_interactively(
+        "Select ETL pipeline", PIPELINES, PIPELINE_LABELS, multi=False
+    )
+    if selected_pipeline is None:
+        raise SystemExit("Pipeline selection cancelled.")
 
     if selected_pipeline not in IMPLEMENTED_PIPELINES:
         print(f"{PIPELINE_LABELS[selected_pipeline]} pipeline: Not implemented yet.")
         return
 
+    if args.queries:
+        selected_queries = frozenset(args.queries)
+    else:
+        result = _select_interactively(
+            "Select queries to run", QUERIES, QUERY_LABELS, multi=True
+        )
+        if result is None:
+            raise SystemExit("Query selection cancelled.")
+        selected_queries = frozenset(result)
+
     if selected_pipeline == "mongodb":
-        batch_size = args.batch_size or prompt_batch_size(DEFAULT_BATCH_SIZE)
-        config = load_pipeline_config(args.config, batch_size=batch_size)
+        config = load_pipeline_config(args.config, batch_size=args.batch_size)
         pipeline = MongoDBPipeline(config)
         try:
-            result = pipeline.execute()
+            result = pipeline.execute(queries=selected_queries)
             logger.info(
                 "Completed MongoDB run %s: %s records, %s batches, %s malformed, %.3fs",
                 result.run_id,
@@ -86,16 +141,19 @@ def main():
                 result.runtime_seconds,
             )
             if not args.skip_report:
-                print_run_report(pipeline.pg_connector.get_connection(), result.run_id)
+                print_run_report(
+                    pipeline.pg_connector.get_connection(),
+                    result.run_id,
+                    queries=selected_queries,
+                )
         finally:
             pipeline.close()
 
-    if selected_pipeline == "pig":
-        batch_size = args.batch_size or prompt_batch_size(DEFAULT_BATCH_SIZE)
-        config = load_pig_config(args.config, batch_size=batch_size)
+    elif selected_pipeline == "pig":
+        config = load_pig_config(args.config, batch_size=args.batch_size)
         pipeline = PigPipeline(config)
         try:
-            result = pipeline.execute()
+            result = pipeline.execute(queries=selected_queries)
             logger.info(
                 "Completed Pig run %s: %s records, %s batches, %s malformed, %.3fs",
                 result.run_id,
@@ -105,82 +163,170 @@ def main():
                 result.runtime_seconds,
             )
             if not args.skip_report:
-                print_run_report(pipeline.pg_connector.get_connection(), result.run_id)
+                print_run_report(
+                    pipeline.pg_connector.get_connection(),
+                    result.run_id,
+                    queries=selected_queries,
+                )
+        finally:
+            pipeline.close()
+
+    elif selected_pipeline == "mapreduce":
+        config = load_mapreduce_config(args.config, batch_size=args.batch_size)
+        pipeline = MapReducePipeline(config)
+        try:
+            result = pipeline.execute(queries=selected_queries)
+            logger.info(
+                "Completed MapReduce run %s: %s records, %s batches, %s malformed, %.3fs",
+                result.run_id,
+                result.total_records_processed,
+                result.non_empty_batches,
+                result.malformed_record_count,
+                result.runtime_seconds,
+            )
+            if not args.skip_report:
+                print_run_report(
+                    pipeline.pg_connector.get_connection(),
+                    result.run_id,
+                    queries=selected_queries,
+                )
+        finally:
+            pipeline.close()
+
+    elif selected_pipeline == "hive":
+        config = load_hive_config(args.config, batch_size=args.batch_size)
+        pipeline = HivePipeline(config)
+        try:
+            result = pipeline.execute(queries=selected_queries)
+            logger.info(
+                "Completed Hive run %s: %s records, %s batches, %s malformed, %.3fs",
+                result.run_id,
+                result.total_records_processed,
+                result.non_empty_batches,
+                result.malformed_record_count,
+                result.runtime_seconds,
+            )
+            if not args.skip_report:
+                print_run_report(
+                    pipeline.pg_connector.get_connection(),
+                    result.run_id,
+                    queries=selected_queries,
+                )
         finally:
             pipeline.close()
 
 
-def select_pipeline_interactively() -> str:
+def _select_interactively(
+    title: str,
+    options: tuple[str, ...],
+    labels: dict[str, str],
+    *,
+    multi: bool,
+) -> str | frozenset[str] | None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise SystemExit(
-            "Interactive pipeline selection requires a terminal. "
-            "Use --pipeline mongodb, --pipeline pig, --pipeline mapreduce, or --pipeline hive."
+            "Interactive selection requires a terminal. "
+            "Use --pipeline and --query flags to run non-interactively."
         )
-
-    selected_pipeline = curses.wrapper(_pipeline_menu)
-    if selected_pipeline is None:
-        raise SystemExit("Pipeline selection cancelled.")
-    return selected_pipeline
+    return _run_inline_menu(title, options, labels, multi=multi)
 
 
-def prompt_batch_size(default: int = DEFAULT_BATCH_SIZE) -> int:
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return default
-
-    while True:
-        raw_value = input(f"Batch size [{default:,}]: ").strip().replace(",", "")
-        if raw_value == "":
-            return default
-        try:
-            batch_size = int(raw_value)
-        except ValueError:
-            print("Please enter a positive integer batch size.")
-            continue
-        if batch_size <= 0:
-            print("Batch size must be greater than 0.")
-            continue
-        return batch_size
-
-
-def _pipeline_menu(stdscr) -> str | None:
-    try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
-
-    stdscr.keypad(True)
+def _run_inline_menu(
+    title: str,
+    options: tuple[str, ...],
+    labels: dict[str, str],
+    *,
+    multi: bool,
+) -> str | frozenset[str] | None:
     selected_index = 0
+    checked: set[str] = set()
 
+    hint = (
+        "↑↓ move   Space toggle   a all/none   Enter confirm   q quit"
+        if multi
+        else "↑↓ move   Enter confirm   q quit"
+    )
+
+    line_count = 0
     while True:
-        stdscr.erase()
-        _safe_addstr(stdscr, 1, 2, "Select ETL pipeline")
-        _safe_addstr(stdscr, 2, 2, "Use Up/Down arrows and Enter. Press q to quit.")
+        lines = _build_menu_lines(title, hint, options, labels, selected_index, checked, multi)
 
-        for index, pipeline_name in enumerate(PIPELINES):
-            status = "implemented" if pipeline_name in IMPLEMENTED_PIPELINES else "not implemented yet"
-            label = f"{PIPELINE_LABELS[pipeline_name]:<12} ({status})"
-            marker = "> " if index == selected_index else "  "
-            attr = curses.A_REVERSE if index == selected_index else curses.A_NORMAL
-            _safe_addstr(stdscr, 4 + index, 4, marker + label, attr)
+        if line_count > 0:
+            sys.stdout.write(f"\033[{line_count}A\r")
+        for line in lines:
+            sys.stdout.write(f"\033[2K{line}\n")
+        sys.stdout.flush()
+        line_count = len(lines)
 
-        stdscr.refresh()
-        key = stdscr.getch()
+        key = _read_raw_key()
 
-        if key in (curses.KEY_UP, ord("k")):
-            selected_index = (selected_index - 1) % len(PIPELINES)
-        elif key in (curses.KEY_DOWN, ord("j")):
-            selected_index = (selected_index + 1) % len(PIPELINES)
-        elif key in (curses.KEY_ENTER, 10, 13):
-            return PIPELINES[selected_index]
-        elif key in (ord("q"), 27):
+        if key == "UP":
+            selected_index = (selected_index - 1) % len(options)
+        elif key == "DOWN":
+            selected_index = (selected_index + 1) % len(options)
+        elif key == "ENTER":
+            if multi:
+                if not checked:
+                    continue
+                return frozenset(checked)
+            return options[selected_index]
+        elif key == "SPACE" and multi:
+            opt = options[selected_index]
+            checked.discard(opt) if opt in checked else checked.add(opt)
+        elif key == "a" and multi:
+            checked = set(options) if checked != set(options) else set()
+        elif key in ("q", "ESC", "CTRL_C"):
             return None
 
 
-def _safe_addstr(stdscr, row: int, col: int, text: str, attr: int = curses.A_NORMAL) -> None:
-    height, width = stdscr.getmaxyx()
-    if row >= height or col >= width:
-        return
-    stdscr.addstr(row, col, text[: max(0, width - col - 1)], attr)
+def _build_menu_lines(
+    title: str,
+    hint: str,
+    options: tuple[str, ...],
+    labels: dict[str, str],
+    selected_index: int,
+    checked: set[str],
+    multi: bool,
+) -> list[str]:
+    lines = [title, f"  {hint}"]
+    for i, opt in enumerate(options):
+        marker = ">" if i == selected_index else " "
+        if multi:
+            check = "x" if opt in checked else " "
+            lines.append(f"  {marker} [{check}]  {labels[opt]}")
+        else:
+            lines.append(f"  {marker}    {labels[opt]}")
+    return lines
+
+
+def _read_raw_key() -> str:
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = os.read(fd, 1)
+        if ch == b"\x1b":
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                ch2 = os.read(fd, 1)
+                if ch2 == b"[":
+                    ready2, _, _ = select.select([fd], [], [], 0.05)
+                    if ready2:
+                        ch3 = os.read(fd, 1)
+                        if ch3 == b"A":
+                            return "UP"
+                        if ch3 == b"B":
+                            return "DOWN"
+            return "ESC"
+        if ch in (b"\r", b"\n"):
+            return "ENTER"
+        if ch == b" ":
+            return "SPACE"
+        if ch == b"\x03":
+            return "CTRL_C"
+        return ch.decode("utf-8", errors="replace")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
 if __name__ == "__main__":

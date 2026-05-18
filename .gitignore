@@ -12,3 +12,5 @@ data/
 
 # Local secrets
 .env
+data/raw/*.txt
+metastore_db
